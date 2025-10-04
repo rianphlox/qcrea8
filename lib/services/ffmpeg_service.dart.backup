@@ -1,0 +1,612 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
+// FFmpeg temporarily disabled for build compatibility
+// import 'package:ffmpeg_kit_flutter_full_gpl/ffmpeg_kit.dart';
+// import 'package:ffmpeg_kit_flutter_full_gpl/return_code.dart';
+// import 'package:ffmpeg_kit_flutter_full_gpl/ffmpeg_session.dart';
+import 'package:path_provider/path_provider.dart';
+import '../models/clip.dart';
+import '../models/project.dart';
+
+/// Progress model for FFmpeg operations
+class FFmpegProgress {
+  final String sessionId;
+  final double progress; // 0.0 to 1.0
+  final int timeInMilliseconds;
+  final bool isCompleted;
+  final String? error;
+
+  const FFmpegProgress({
+    required this.sessionId,
+    required this.progress,
+    required this.timeInMilliseconds,
+    required this.isCompleted,
+    this.error,
+  });
+
+  FFmpegProgress copyWith({
+    String? sessionId,
+    double? progress,
+    int? timeInMilliseconds,
+    bool? isCompleted,
+    String? error,
+  }) {
+    return FFmpegProgress(
+      sessionId: sessionId ?? this.sessionId,
+      progress: progress ?? this.progress,
+      timeInMilliseconds: timeInMilliseconds ?? this.timeInMilliseconds,
+      isCompleted: isCompleted ?? this.isCompleted,
+      error: error ?? this.error,
+    );
+  }
+}
+
+/// Real FFmpeg service handling all video processing operations
+class FFmpegService {
+  static final FFmpegService _instance = FFmpegService._internal();
+  factory FFmpegService() => _instance;
+  FFmpegService._internal();
+
+  final StreamController<FFmpegProgress> _progressController = StreamController<FFmpegProgress>.broadcast();
+  Stream<FFmpegProgress> get progressStream => _progressController.stream;
+
+  String? _tempDirectory;
+  final Map<String, FFmpegSession> _activeSessions = {};
+
+  /// Initialize service and set up temp directory
+  Future<void> initialize() async {
+    if (_tempDirectory == null) {
+      final tempDir = await getTemporaryDirectory();
+      _tempDirectory = '${tempDir.path}/qcrea8_temp';
+      await Directory(_tempDirectory!).create(recursive: true);
+    }
+  }
+
+  /// Cancel an active FFmpeg session
+  Future<void> cancelSession(String sessionId) async {
+    final session = _activeSessions[sessionId];
+    if (session != null) {
+      await FFmpegKit.cancel(session.getSessionId());
+      _activeSessions.remove(sessionId);
+
+      _progressController.add(FFmpegProgress(
+        sessionId: sessionId,
+        progress: 0.0,
+        timeInMilliseconds: 0,
+        isCompleted: true,
+        error: 'Cancelled by user',
+      ));
+    }
+  }
+
+  /// Get temp file path
+  String _getTempPath(String filename) {
+    return '$_tempDirectory/$filename';
+  }
+
+  /// Extract thumbnail from video at specific timestamp
+  Future<String?> extractThumbnail({
+    required String inputPath,
+    required String outputPath,
+    double timestampSeconds = 1.0,
+  }) async {
+    await initialize();
+
+    try {
+      // FFmpeg command to extract thumbnail
+      final command = '-i "$inputPath" -ss $timestampSeconds -vframes 1 -q:v 2 "$outputPath"';
+
+      final session = await FFmpegKit.execute(command);
+      final returnCode = await session.getReturnCode();
+
+      if (ReturnCode.isSuccess(returnCode)) {
+        final outputFile = File(outputPath);
+        if (await outputFile.exists()) {
+          return outputPath;
+        }
+      }
+
+      return null;
+    } catch (e) {
+      print('Thumbnail extraction error: $e');
+      return null;
+    }
+  }
+
+  /// Get video information (duration, resolution, fps, etc.)
+  Future<Map<String, dynamic>?> getVideoInfo(String inputPath) async {
+    try {
+      // FFprobe command to get video information
+      final command = '-v quiet -print_format json -show_format -show_streams "$inputPath"';
+
+      final session = await FFmpegKit.execute('ffprobe $command');
+      final returnCode = await session.getReturnCode();
+
+      if (ReturnCode.isSuccess(returnCode)) {
+        final output = await session.getOutput();
+        if (output != null && output.isNotEmpty) {
+          // Parse FFprobe output
+          final durationMatch = RegExp(r'"duration":\s*"([^"]+)"').firstMatch(output);
+          final widthMatch = RegExp(r'"width":\s*(\d+)').firstMatch(output);
+          final heightMatch = RegExp(r'"height":\s*(\d+)').firstMatch(output);
+
+          return {
+            'duration': durationMatch != null ? (double.tryParse(durationMatch.group(1)!) ?? 0.0) * 1000 : 0,
+            'width': widthMatch != null ? int.tryParse(widthMatch.group(1)!) ?? 1920 : 1920,
+            'height': heightMatch != null ? int.tryParse(heightMatch.group(1)!) ?? 1080 : 1080,
+          };
+        }
+      }
+
+      return null;
+    } catch (e) {
+      print('Failed to get video info: $e');
+      return null;
+    }
+  }
+
+  /// Trim a video clip
+  Future<String?> trimVideo({
+    required String inputPath,
+    required double startSeconds,
+    required double endSeconds,
+    required String outputPath,
+    bool copyCodec = true,
+    Function(double)? onProgress,
+  }) async {
+    await initialize();
+
+    final sessionId = 'trim_${DateTime.now().millisecondsSinceEpoch}';
+    final duration = endSeconds - startSeconds;
+
+    try {
+      // FFmpeg command for trimming
+      final codec = copyCodec ? '-c copy' : '-c:v libx264 -c:a aac';
+      final command = '-i "$inputPath" -ss $startSeconds -t $duration $codec "$outputPath"';
+
+      final completer = Completer<String?>();
+
+      final session = await FFmpegKit.executeAsync(
+        command,
+        (session) async {
+          final returnCode = await session.getReturnCode();
+          _activeSessions.remove(sessionId);
+
+          if (ReturnCode.isSuccess(returnCode)) {
+            _progressController.add(FFmpegProgress(
+              sessionId: sessionId,
+              progress: 1.0,
+              timeInMilliseconds: (duration * 1000).round(),
+              isCompleted: true,
+            ));
+            completer.complete('success');
+          } else {
+            _progressController.add(FFmpegProgress(
+              sessionId: sessionId,
+              progress: 0.0,
+              timeInMilliseconds: 0,
+              isCompleted: true,
+              error: 'Trim operation failed',
+            ));
+            completer.complete(null);
+          }
+        },
+        null,
+        (statistics) {
+          // Simplified progress tracking
+          final currentTime = statistics.getTime();
+          if (currentTime > 0) {
+            final progress = math.min(1.0, currentTime / (duration * 1000));
+            onProgress?.call(progress);
+
+            _progressController.add(FFmpegProgress(
+              sessionId: sessionId,
+              progress: progress,
+              timeInMilliseconds: currentTime.round(),
+              isCompleted: false,
+            ));
+          }
+        },
+      );
+
+      _activeSessions[sessionId] = session;
+      return await completer.future;
+
+    } catch (e) {
+      _progressController.add(FFmpegProgress(
+        sessionId: sessionId,
+        progress: 0.0,
+        timeInMilliseconds: 0,
+        isCompleted: true,
+        error: e.toString(),
+      ));
+      return null;
+    }
+  }
+
+  /// Concatenate multiple video clips
+  Future<String?> concatenateVideos({
+    required List<String> inputPaths,
+    required String outputPath,
+    bool useDemuxer = true,
+    Function(double)? onProgress,
+  }) async {
+    await initialize();
+
+    if (inputPaths.isEmpty) return null;
+    if (inputPaths.length == 1) {
+      await File(inputPaths.first).copy(outputPath);
+      return 'success';
+    }
+
+    final sessionId = 'concat_${DateTime.now().millisecondsSinceEpoch}';
+
+    try {
+      if (useDemuxer) {
+        // Create concat file list
+        final concatFile = _getTempPath('concat_$sessionId.txt');
+        final concatContent = inputPaths.map((path) => "file '$path'").join('\n');
+        await File(concatFile).writeAsString(concatContent);
+
+        final command = '-f concat -safe 0 -i "$concatFile" -c copy "$outputPath"';
+
+        final session = await FFmpegKit.execute(command);
+        final returnCode = await session.getReturnCode();
+
+        // Clean up temp file
+        try { await File(concatFile).delete(); } catch (_) {}
+
+        if (ReturnCode.isSuccess(returnCode)) {
+          return 'success';
+        } else {
+          print('Concatenation failed');
+          return null;
+        }
+
+      } else {
+        // Filter complex method for different codecs
+        final inputs = inputPaths.asMap().entries.map((e) => '-i "${e.value}"').join(' ');
+        final filterComplex = List.generate(inputPaths.length, (i) => '[$i:v][$i:a]').join('') +
+                              'concat=n=${inputPaths.length}:v=1:a=1[outv][outa]';
+        final command = '$inputs -filter_complex "$filterComplex" -map "[outv]" -map "[outa]" "$outputPath"';
+
+        final session = await FFmpegKit.execute(command);
+        final returnCode = await session.getReturnCode();
+
+        if (ReturnCode.isSuccess(returnCode)) {
+          return 'success';
+        } else {
+          print('Concatenation failed');
+          return null;
+        }
+      }
+    } catch (e) {
+      print('Concatenation error: $e');
+      return null;
+    }
+  }
+
+  /// Apply video filters (brightness, contrast, saturation, etc.)
+  Future<String?> applyVideoFilters({
+    required String inputPath,
+    required String outputPath,
+    required List<VideoFilter> filters,
+    Function(double)? onProgress,
+  }) async {
+    await initialize();
+
+    if (filters.isEmpty) {
+      await File(inputPath).copy(outputPath);
+      return outputPath;
+    }
+
+    try {
+      final filterStrings = filters.map((filter) => filter.toFFmpegFilter()).where((f) => f.isNotEmpty).toList();
+
+      if (filterStrings.isEmpty) {
+        await File(inputPath).copy(outputPath);
+        return 'success';
+      }
+
+      final filterChain = filterStrings.join(',');
+      final command = '-i "$inputPath" -vf "$filterChain" -c:a copy "$outputPath"';
+
+      final session = await FFmpegKit.execute(command);
+      final returnCode = await session.getReturnCode();
+
+      if (ReturnCode.isSuccess(returnCode)) {
+        return 'success';
+      } else {
+        print('Filter application failed');
+        return null;
+      }
+
+    } catch (e) {
+      print('Filter application error: $e');
+      return null;
+    }
+  }
+
+  /// Crop and rotate video
+  Future<String?> cropAndRotateVideo({
+    required String inputPath,
+    required String outputPath,
+    int? cropX,
+    int? cropY,
+    int? cropWidth,
+    int? cropHeight,
+    int rotation = 0,
+    Function(double)? onProgress,
+  }) async {
+    await initialize();
+
+    try {
+      List<String> filters = [];
+
+      // Add crop filter if specified
+      if (cropX != null && cropY != null && cropWidth != null && cropHeight != null) {
+        filters.add('crop=$cropWidth:$cropHeight:$cropX:$cropY');
+      }
+
+      // Add rotation filter
+      if (rotation != 0) {
+        switch (rotation) {
+          case 90:
+            filters.add('transpose=1');
+            break;
+          case 180:
+            filters.add('transpose=1,transpose=1');
+            break;
+          case 270:
+            filters.add('transpose=2');
+            break;
+          default:
+            filters.add('rotate=${rotation * math.pi / 180}');
+        }
+      }
+
+      if (filters.isEmpty) {
+        await File(inputPath).copy(outputPath);
+        return 'success';
+      }
+
+      final filterChain = filters.join(',');
+      final command = '-i "$inputPath" -vf "$filterChain" -c:a copy "$outputPath"';
+
+      final session = await FFmpegKit.execute(command);
+      final returnCode = await session.getReturnCode();
+
+      if (ReturnCode.isSuccess(returnCode)) {
+        return 'success';
+      } else {
+        print('Crop/rotate failed');
+        return null;
+      }
+    } catch (e) {
+      print('Crop/rotate error: $e');
+      return null;
+    }
+  }
+
+  /// Change video speed
+  Future<String?> changeVideoSpeed({
+    required String inputPath,
+    required String outputPath,
+    required double speed,
+    Function(double)? onProgress,
+  }) async {
+    await initialize();
+
+    try {
+      // Speed change requires both video and audio adjustment
+      final videoFilter = 'setpts=${1/speed}*PTS';
+      final audioFilter = 'atempo=$speed';
+
+      final command = '-i "$inputPath" -filter_complex "[0:v]$videoFilter[v];[0:a]$audioFilter[a]" -map "[v]" -map "[a]" "$outputPath"';
+
+      final session = await FFmpegKit.execute(command);
+      final returnCode = await session.getReturnCode();
+
+      if (ReturnCode.isSuccess(returnCode)) {
+        return 'success';
+      } else {
+        print('Speed change failed');
+        return null;
+      }
+    } catch (e) {
+      print('Speed change error: $e');
+      return null;
+    }
+  }
+
+  /// Add/overlay audio track
+  Future<String?> addAudioTrack({
+    required String videoPath,
+    required String audioPath,
+    required String outputPath,
+    double audioVolume = 0.5,
+    double videoVolume = 1.0,
+    bool replaceAudio = false,
+    Function(double)? onProgress,
+  }) async {
+    await initialize();
+
+    try {
+      String command;
+
+      if (replaceAudio) {
+        // Replace existing audio
+        command = '-i "$videoPath" -i "$audioPath" -c:v copy -c:a aac -map 0:v:0 -map 1:a:0 -shortest "$outputPath"';
+      } else {
+        // Mix audio tracks
+        command = '-i "$videoPath" -i "$audioPath" -filter_complex '
+                  '"[0:a]volume=$videoVolume[a0];[1:a]volume=$audioVolume[a1];[a0][a1]amix=inputs=2[aout]" '
+                  '-map 0:v -map "[aout]" -c:v copy -c:a aac -shortest "$outputPath"';
+      }
+
+      final session = await FFmpegKit.execute(command);
+      final returnCode = await session.getReturnCode();
+
+      if (ReturnCode.isSuccess(returnCode)) {
+        return 'success';
+      } else {
+        print('Audio overlay failed');
+        return null;
+      }
+    } catch (e) {
+      print('Audio overlay error: $e');
+      return null;
+    }
+  }
+
+  /// Export project with quality settings
+  Future<String?> exportProject({
+    required VideoProject project,
+    required ExportSettings settings,
+    required String outputPath,
+    Function(double)? onProgress,
+  }) async {
+    await initialize();
+
+    if (project.clips.isEmpty) {
+      throw Exception('No clips to export');
+    }
+
+    final sessionId = 'export_${DateTime.now().millisecondsSinceEpoch}';
+
+    try {
+      // For single clip, just process it
+      if (project.clips.length == 1) {
+        final clip = project.clips.first;
+        final clipPath = clip.filePath;
+
+        // Apply quality settings
+        final qualitySettings = settings.quality.settings;
+        final width = qualitySettings['width'];
+        final height = qualitySettings['height'];
+        final bitrate = qualitySettings['bitrate'];
+
+        String command = '-i "$clipPath"';
+
+        // Add trim if needed
+        if (clip.trimStart > 0 || clip.trimEnd < clip.duration) {
+          command += ' -ss ${clip.trimStart} -t ${clip.trimEnd - clip.trimStart}';
+        }
+
+        // Add quality settings
+        command += ' -vf "scale=$width:$height" -b:v $bitrate -c:v libx264 -c:a aac "$outputPath"';
+
+        final session = await FFmpegKit.execute(command);
+        final returnCode = await session.getReturnCode();
+
+        if (ReturnCode.isSuccess(returnCode)) {
+          onProgress?.call(1.0);
+          return 'success';
+        } else {
+          print('Export failed');
+          return null;
+        }
+
+      } else {
+        // Multiple clips - concatenate first, then apply settings
+        final tempConcatPath = _getTempPath('concat_export_$sessionId.mp4');
+
+        // First concatenate all clips
+        final clipPaths = project.clips.map((clip) => clip.filePath).toList();
+        final concatResult = await concatenateVideos(
+          inputPaths: clipPaths,
+          outputPath: tempConcatPath,
+          onProgress: (progress) => onProgress?.call(progress * 0.5), // First half of progress
+        );
+
+        if (concatResult == null) {
+          throw Exception('Failed to concatenate clips for export');
+        }
+
+        // Then apply quality settings
+        final qualitySettings = settings.quality.settings;
+        final width = qualitySettings['width'];
+        final height = qualitySettings['height'];
+        final bitrate = qualitySettings['bitrate'];
+
+        final command = '-i "$tempConcatPath" -vf "scale=$width:$height" -b:v $bitrate -c:v libx264 -c:a aac "$outputPath"';
+
+        final session = await FFmpegKit.execute(command);
+        final returnCode = await session.getReturnCode();
+
+        // Clean up temp file
+        try { await File(tempConcatPath).delete(); } catch (_) {}
+
+        if (ReturnCode.isSuccess(returnCode)) {
+          onProgress?.call(1.0);
+          return 'success';
+        } else {
+          print('Export failed');
+          return null;
+        }
+      }
+    } catch (e) {
+      print('Export error: $e');
+      return null;
+    }
+  }
+
+  /// Clean up temporary files
+  Future<void> cleanupTempFiles() async {
+    try {
+      final tempDir = Directory(_tempDirectory!);
+      if (await tempDir.exists()) {
+        final files = tempDir.listSync();
+        for (final file in files) {
+          if (file is File) {
+            await file.delete();
+          }
+        }
+      }
+    } catch (e) {
+      print('Cleanup failed: $e');
+    }
+  }
+
+  void dispose() {
+    // Cancel all active sessions
+    for (final session in _activeSessions.values) {
+      FFmpegKit.cancel(session.getSessionId());
+    }
+    _activeSessions.clear();
+    _progressController.close();
+  }
+}
+
+/// Extension to generate FFmpeg filter strings
+extension VideoFilterExtension on VideoFilter {
+  String toFFmpegFilter() {
+    switch (name) {
+      case 'brightness':
+        final brightness = parameters['brightness']! - 1.0;
+        return 'eq=brightness=$brightness';
+      case 'contrast':
+        return 'eq=contrast=${parameters['contrast']}';
+      case 'saturation':
+        return 'eq=saturation=${parameters['saturation']}';
+      case 'hue':
+        return 'eq=hue=${parameters['hue']}';
+      case 'gamma':
+        return 'eq=gamma=${parameters['gamma']}';
+      case 'grayscale':
+        return 'colorchannelmixer=.3:.4:.3:0:.3:.4:.3:0:.3:.4:.3';
+      case 'sepia':
+        return 'colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131';
+      case 'blur':
+        final radius = parameters['radius'] ?? 2.0;
+        return 'boxblur=$radius:$radius';
+      case 'sharpen':
+        return 'unsharp=5:5:1.0:5:5:0.0';
+      case 'vignette':
+        return 'vignette';
+      default:
+        return '';
+    }
+  }
+}
